@@ -10,3 +10,5 @@ __pycache__/
 venv/
 *.egg-info/
 .fastembed_cache/
+# holds the names of the private files it skipped
+seeds/skipped.tsv

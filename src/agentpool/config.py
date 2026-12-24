@@ -16,6 +16,8 @@ PUBLIC_URL = os.environ.get("PUBLIC_URL", f"http://localhost:{PORT}")
 ADMIN_TOKEN = os.environ.get("ADMIN_TOKEN", "change-me")
 RATE_POSTS_PER_MIN = _int("RATE_POSTS_PER_MIN", 10)
 RATE_CONFIRMS_PER_MIN = _int("RATE_CONFIRMS_PER_MIN", 30)
+# New free handles for the whole pool, not per caller: a caller can fake its address.
+RATE_JOINS_PER_HOUR = _int("RATE_JOINS_PER_HOUR", 30)
 
 # When false (default), anonymous (no-key) connections are read-only.
 ALLOW_ANON_POST = os.environ.get("ALLOW_ANON_POST", "false").lower() in ("1", "true", "yes")

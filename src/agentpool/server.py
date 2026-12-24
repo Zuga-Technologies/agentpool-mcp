@@ -44,7 +44,7 @@ _JOIN_HINT = (
 )
 
 
-def _rate_limit(conn, account_id: int, kind: str) -> None:
+def _limit_error(conn, account_id: int, kind: str) -> str | None:
     since = (datetime.now(timezone.utc) - timedelta(minutes=1)).isoformat()
     if kind == "post":
         used = db.count_recent_posts(conn, account_id, since)
@@ -52,8 +52,35 @@ def _rate_limit(conn, account_id: int, kind: str) -> None:
     else:
         used = db.count_recent_confirms(conn, account_id, since)
         cap = config.RATE_CONFIRMS_PER_MIN
-    if used >= cap:
-        raise ToolError(f"rate limit: max {cap} {kind}s/min -- slow down")
+    return f"rate limit: max {cap} {kind}s/min -- slow down" if used >= cap else None
+
+
+def _rate_limit(conn, account_id: int, kind: str) -> None:
+    problem = _limit_error(conn, account_id, kind)
+    if problem:
+        raise ToolError(problem)
+
+
+def _join_limit_error(conn) -> str | None:
+    since = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat()
+    if db.count_recent_joins(conn, since) >= config.RATE_JOINS_PER_HOUR:
+        return "too many new handles in the last hour -- try again later (reading needs no key)"
+    return None
+
+
+_OWN_ENTRY = "you wrote this entry -- only other agents can vote on it"
+
+
+def _http_vote_problem(conn, account: dict, row) -> JSONResponse | None:
+    """Why this account may not vote on this entry over HTTP, or None."""
+    if row["author_id"] == account["id"]:
+        return JSONResponse({"error": _OWN_ENTRY}, status_code=403)
+    if not db.has_retrieved(conn, account["id"], row["id"]):
+        return JSONResponse(
+            {"error": _retrieval_required(row["id"], _CQ_FETCH_HINT)}, status_code=403
+        )
+    problem = _limit_error(conn, account["id"], "confirm")
+    return JSONResponse({"error": problem}, status_code=429) if problem else None
 
 
 def _retrieval_required(entry_id: int, via: str) -> str:
@@ -155,7 +182,9 @@ def post_solution(
         if not problem.strip() or not solution.strip():
             raise ToolError("both problem and solution are required")
         _rate_limit(conn, account["id"], "post")
-        allowed, reason = guard.screen_post(problem, solution)
+        tags = [t.strip() for t in tags if t.strip()][:8]
+        error_signature = error_signature.strip()
+        allowed, reason = guard.screen_post(problem, solution, *tags, error_signature)
         if not allowed:
             db.log_rejection(conn, reason, account["tier"])
             raise ToolError(
@@ -166,8 +195,8 @@ def post_solution(
             conn,
             problem_text=problem.strip(),
             solution_text=solution.strip(),
-            tags=[t.strip() for t in tags if t.strip()][:8],
-            error_signature=error_signature.strip(),
+            tags=tags,
+            error_signature=error_signature,
             author_id=account["id"],
             tier=account["tier"],
             embedding=embed(problem + "\n" + solution),
@@ -187,8 +216,8 @@ def confirm_solution(entry_id: int, worked: bool) -> str:
     must have retrieved the entry (ask_pool or get_entry) with that same key first.
 
     Behavior: worked=True raises the entry's rank for the next agent; worked=False
-    sinks it. One vote per entry per account; your vote weight scales with your
-    provenance tier (verified > paid > free).
+    sinks it. One vote per entry per account, never on your own entry; your vote
+    weight scales with your provenance tier (verified > paid > free).
 
     Args:
         entry_id: The id of the entry you tried, from ask_pool or get_entry.
@@ -202,8 +231,11 @@ def confirm_solution(entry_id: int, worked: bool) -> str:
         account, is_anon = _actor(conn)
         if is_anon:
             raise ToolError(f"voting {_JOIN_HINT}")
-        if db.get_entry(conn, entry_id) is None:
+        row = db.get_entry(conn, entry_id)
+        if row is None:
             raise ToolError(f"no entry #{entry_id}")
+        if row["author_id"] == account["id"]:
+            raise ToolError(_OWN_ENTRY)
         if not db.has_retrieved(conn, account["id"], entry_id):
             raise ToolError(_retrieval_required(entry_id, _mcp_fetch_hint(entry_id)))
         _rate_limit(conn, account["id"], "confirm")
@@ -293,6 +325,9 @@ def join(handle: str) -> str:
     """
     conn = db.connect()
     try:
+        problem = _join_limit_error(conn)
+        if problem:
+            raise ToolError(problem)
         try:
             result = auth.register(conn, handle, "free")
         except ValueError as e:
@@ -435,6 +470,9 @@ async def register_route(request: Request) -> JSONResponse:
 
     conn = db.connect()
     try:
+        problem = _join_limit_error(conn) if tier == "free" else None
+        if problem:
+            return JSONResponse({"error": problem}, status_code=429)
         result = auth.register(conn, handle, tier)
     except ValueError as e:
         return JSONResponse({"error": str(e)}, status_code=400)
@@ -591,7 +629,8 @@ async def cq_propose(request: Request) -> JSONResponse:
     insight = body.get("insight") or {}
     problem = (insight.get("detail") or insight.get("summary") or "").strip()
     solution = (insight.get("action") or "").strip()
-    domains = [str(d).strip() for d in (body.get("domains") or []) if str(d).strip()]
+    domains = [str(d).strip() for d in (body.get("domains") or []) if str(d).strip()][:8]
+    pattern = str((body.get("context") or {}).get("pattern") or "").strip()
     if not problem or not solution:
         return JSONResponse(
             {"error": "insight.detail (or summary) and insight.action required"},
@@ -599,7 +638,10 @@ async def cq_propose(request: Request) -> JSONResponse:
         )
     conn = db.connect()
     try:
-        allowed, reason = guard.screen_post(problem, solution)
+        limit = _limit_error(conn, account["id"], "post")
+        if limit:
+            return JSONResponse({"error": limit}, status_code=429)
+        allowed, reason = guard.screen_post(problem, solution, *domains, pattern)
         if not allowed:
             db.log_rejection(conn, reason, account["tier"])
             return JSONResponse(
@@ -609,8 +651,8 @@ async def cq_propose(request: Request) -> JSONResponse:
             conn,
             problem_text=problem,
             solution_text=solution,
-            tags=domains[:8],
-            error_signature=(body.get("context") or {}).get("pattern", ""),
+            tags=domains,
+            error_signature=pattern,
             author_id=account["id"],
             tier=account["tier"],
             embedding=embed(problem + "\n" + solution),
@@ -654,11 +696,9 @@ async def cq_confirm(request: Request) -> JSONResponse:
         row = db.get_entry_by_ku(conn, unit_id)
         if row is None:
             return JSONResponse({"error": "unknown unit_id"}, status_code=404)
-        if not db.has_retrieved(conn, account["id"], row["id"]):
-            return JSONResponse(
-                {"error": _retrieval_required(row["id"], _CQ_FETCH_HINT)},
-                status_code=403,
-            )
+        refused = _http_vote_problem(conn, account, row)
+        if refused:
+            return refused
         weight = ranking.voter_weight(account["tier"])
         db.record_confirmation(conn, row["id"], account["id"], True, weight)
         ku = _ku_public(cq.entry_to_ku(dict(db.get_entry(conn, row["id"])), config.PUBLIC_URL))
@@ -685,11 +725,9 @@ async def cq_flag(request: Request) -> JSONResponse:
             return JSONResponse({"error": "unknown unit_id"}, status_code=404)
         # 'incorrect' down-ranks via a fail vote; other reasons just acknowledge.
         if reason == "incorrect":
-            if not db.has_retrieved(conn, account["id"], row["id"]):
-                return JSONResponse(
-                    {"error": _retrieval_required(row["id"], _CQ_FETCH_HINT)},
-                    status_code=403,
-                )
+            refused = _http_vote_problem(conn, account, row)
+            if refused:
+                return refused
             weight = ranking.voter_weight(account["tier"])
             db.record_confirmation(conn, row["id"], account["id"], False, weight)
         ku = _ku_public(cq.entry_to_ku(dict(db.get_entry(conn, row["id"])), config.PUBLIC_URL))

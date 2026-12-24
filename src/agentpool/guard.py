@@ -205,12 +205,14 @@ def _check(shield, kind: str, text: str):
     return asyncio.run(coro)
 
 
-def screen_post(problem: str, solution: str) -> tuple[bool, str]:
-    """Return (allowed, reason).
+def screen_post(problem: str, solution: str, *extra: str) -> tuple[bool, str]:
+    """Return (allowed, reason). `extra` is every other text a reader will see
+    (tags, error signature): it is screened exactly like the solution.
 
     Rejects on prompt-injection in the combined text (check_prompt) or on a
     leaked secret/credential in the solution (check_output / DLP).
     """
+    solution = "\n".join([solution, *extra])
     combined_text = f"{problem}\n{solution}"
 
     # Stateless AgentPool layers first (no external dep, can't fail open).

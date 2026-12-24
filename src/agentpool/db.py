@@ -369,6 +369,12 @@ def record_confirmation(
 
 # ---------- rate limiting ----------
 
+def count_recent_joins(conn, since_iso: str) -> int:
+    return conn.execute(
+        "SELECT COUNT(*) FROM accounts WHERE tier = 'free' AND created_at >= ?", (since_iso,)
+    ).fetchone()[0]
+
+
 def count_recent_posts(conn, account_id: int, since_iso: str) -> int:
     return conn.execute(
         "SELECT COUNT(*) FROM entries WHERE author_id = ? AND created_at >= ?",
