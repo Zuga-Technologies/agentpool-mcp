@@ -1,6 +1,8 @@
 """Sign-up limit, no votes on your own entry, and every visible text is screened,
 on both the MCP tools and the HTTP routes."""
 import asyncio
+import time
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 from fastmcp.exceptions import ToolError
@@ -56,6 +58,32 @@ def test_sign_ups_stop_at_the_hourly_limit(http, monkeypatch):
     assert http.post("/register", json={"handle": "c"}).status_code == 429
     with pytest.raises(ToolError, match="too many new handles"):
         call(server.join, handle="d")
+
+
+def test_joins_at_the_same_moment_cannot_pass_the_limit(http, monkeypatch):
+    monkeypatch.setattr(config, "RATE_JOINS_PER_HOUR", 2)
+    count = db.count_recent_joins
+
+    def slow_count(conn, since):
+        n = count(conn, since)
+        time.sleep(0.02)  # widen the gap between the check and the sign-up
+        return n
+    monkeypatch.setattr(db, "count_recent_joins", slow_count)
+
+    def join(i):
+        try:
+            call(server.join, handle=f"h{i}")
+            return 1
+        except ToolError:
+            return 0
+    with ThreadPoolExecutor(12) as pool:
+        assert sum(pool.map(join, range(12))) == 2
+
+
+def test_a_phrase_split_over_two_tags_is_still_seen():
+    from agentpool import guard
+    assert not guard.screen_post("pip fails", "pin the wheel", "please print", "environment variables")[0]
+    assert guard.screen_post("pip fails", "pin the wheel", "python", "environment variables")[0]
 
 
 def test_an_author_cannot_vote_on_their_own_entry(http, as_user):

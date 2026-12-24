@@ -1,4 +1,5 @@
 """AgentPool FastMCP server: 5 tools + /register + /health."""
+import threading
 from datetime import datetime, timedelta, timezone
 
 from fastmcp import FastMCP
@@ -59,6 +60,10 @@ def _rate_limit(conn, account_id: int, kind: str) -> None:
     problem = _limit_error(conn, account_id, kind)
     if problem:
         raise ToolError(problem)
+
+
+# Held over the check AND the sign-up: tools run in threads, so many joins at once would all pass the check.
+_JOIN_LOCK = threading.Lock()
 
 
 def _join_limit_error(conn) -> str | None:
@@ -325,11 +330,14 @@ def join(handle: str) -> str:
     """
     conn = db.connect()
     try:
-        problem = _join_limit_error(conn)
-        if problem:
-            raise ToolError(problem)
         try:
-            result = auth.register(conn, handle, "free")
+            with _JOIN_LOCK:
+                problem = _join_limit_error(conn)
+                if problem:
+                    raise ToolError(problem)
+                result = auth.register(conn, handle, "free")
+        except ToolError:
+            raise
         except ValueError as e:
             raise ToolError(str(e))
         except Exception as e:
@@ -470,10 +478,11 @@ async def register_route(request: Request) -> JSONResponse:
 
     conn = db.connect()
     try:
-        problem = _join_limit_error(conn) if tier == "free" else None
-        if problem:
-            return JSONResponse({"error": problem}, status_code=429)
-        result = auth.register(conn, handle, tier)
+        with _JOIN_LOCK:
+            problem = _join_limit_error(conn) if tier == "free" else None
+            if problem:
+                return JSONResponse({"error": problem}, status_code=429)
+            result = auth.register(conn, handle, tier)
     except ValueError as e:
         return JSONResponse({"error": str(e)}, status_code=400)
     except Exception as e:

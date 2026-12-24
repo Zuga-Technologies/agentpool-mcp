@@ -216,7 +216,8 @@ def screen_post(problem: str, solution: str, *extra: str) -> tuple[bool, str]:
     combined_text = f"{problem}\n{solution}"
 
     # Stateless AgentPool layers first (no external dep, can't fail open).
-    if _exfil_instruction(combined_text):
+    # The extras also as one line: readers see tags side by side, so a phrase split over two is whole again.
+    if _exfil_instruction(combined_text) or _exfil_instruction(" ".join(" ".join(extra).split())):
         return False, "exfiltration instruction (sensitive target + network sink)"
     if _csam_solicitation(combined_text):
         return False, "content policy violation"
